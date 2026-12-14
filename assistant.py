@@ -56,17 +56,18 @@ class Agent:
         tools=None,
         model=None,
         tool_choice="auto",
-        max_tool_rounds=5
+        max_tool_rounds=5,
+        streaming=False
     ):
         self.client = client
         self.instruction = instruction
         self.model = model
         self.tool_choice = tool_choice
         self.max_tool_rounds = max_tool_rounds
+        self.streaming = streaming
 
         tools = tools or []
 
-        # Словарь: имя инструмента -> Pydantic-класс
         self.tool_map = {
             tool.__name__: tool
             for tool in tools
@@ -74,25 +75,18 @@ class Agent:
             and issubclass(tool, BaseModel)
         }
 
-        # Преобразуем инструменты в формат Responses API
         self.tools = [
             self._create_tool_annot(tool)
             for tool in tools
         ]
 
-        # Храним previous_response_id для каждой сессии
         self.user_sessions = {}
 
     @staticmethod
     def _create_tool_annot(tool):
-        """Создаёт описание инструмента для Responses API."""
-
-        # Обычный словарь, например file_search,
-        # передаём без изменений
         if isinstance(tool, dict):
             return tool
 
-        # Pydantic-класс преобразуем в описание функции
         if isinstance(tool, type) and issubclass(tool, BaseModel):
             return {
                 "type": "function",
@@ -103,81 +97,143 @@ class Agent:
 
         raise TypeError(f"Неподдерживаемый инструмент: {tool}")
 
-    def __call__(self, message, session_id="default"):
-        """Обрабатывает сообщение пользователя."""
+    def _create_response(self, input_data, previous_response_id=None):
+        params = {
+            "model": self.model,
+            "instructions": self.instruction,
+            "input": input_data,
+            "tools": self.tools,
+            "tool_choice": self.tool_choice,
+            "previous_response_id": previous_response_id,
+            "store": True
+        }
 
-        previous_response_id = self.user_sessions.get(session_id)
+        # Обычный режим
+        if not self.streaming:
+            return self.client.responses.create(**params)
 
-        # Первый запрос к модели
-        response = self.client.responses.create(
-            model=self.model,
-            instructions=self.instruction,
-            input=message,
-            tools=self.tools,
-            tool_choice=self.tool_choice,
-            previous_response_id=previous_response_id,
-            store=True
+        # Режим стриминга
+        stream = self.client.responses.create(
+            **params,
+            stream=True
         )
 
-        # Обрабатываем вызовы Python-функций
+        response_id = None
+        final_response = None
+        has_text = False
+
+        try:
+            for event in stream:
+
+                if event.type in (
+                    "response.created",
+                    "response.in_progress"
+                ):
+                    response_id = event.response.id
+
+                elif event.type == "response.output_text.delta":
+                    print(event.delta, end="", flush=True)
+                    has_text = True
+
+                elif event.type in (
+                    "response.completed",
+                    "response.done",
+                    "response.incomplete",
+                    "response.failed"
+                ):
+                    final_response = getattr(event, "response", None)
+
+                    if final_response is not None:
+                        response_id = final_response.id
+
+                elif event.type == "error":
+                    raise RuntimeError(str(event))
+
+        finally:
+            stream.close()
+
+        if has_text:
+            print()
+
+        # Если получили готовый объект Response из событий
+        if final_response is not None:
+            return final_response
+
+        # Иначе получаем полный объект по ID
+        if response_id:
+            return self.client.responses.retrieve(response_id)
+
+        raise RuntimeError("Не удалось получить ответ модели.")
+
+    def __call__(self, message, session_id="default"):
+        previous_response_id = self.user_sessions.get(session_id)
+
+        response = self._create_response(
+            input_data=message,
+            previous_response_id=previous_response_id
+        )
+
+        print("\n[DEBUG: Response output]")
+
+        for item in response.output:
+            print(item.type)
+
+        # Обработка вызовов инструментов
         for _ in range(self.max_tool_rounds):
 
+            if response.status in ("failed", "cancelled", "incomplete"):
+                break
+
             tool_calls = [
-                item
-                for item in response.output
+                item for item in response.output
                 if item.type == "function_call"
             ]
 
-            # Если модель не вызвала Python-инструменты,
-            # значит, можно завершить обработку
             if not tool_calls:
                 break
 
             outputs = []
 
             for call in tool_calls:
-                print(f"Обработка: {call.name} ({call.arguments})")
+                print(f"\n[Вызов инструмента: {call.name}]")
 
                 try:
-                    # Находим нужный Pydantic-класс
                     tool_class = self.tool_map[call.name]
 
-                    # Преобразуем JSON-аргументы в Python-словарь
-                    arguments = json.loads(call.arguments or "{}")
+                    arguments = json.loads(
+                        call.arguments or "{}"
+                    )
 
-                    # Создаём Pydantic-объект и проверяем данные
                     obj = tool_class.model_validate(arguments)
 
-                    # Выполняем бизнес-логику инструмента
                     result = obj.process(session_id)
 
                 except Exception as error:
                     result = f"Ошибка выполнения инструмента: {error}"
 
-                # Формируем результат для Responses API
                 outputs.append({
                     "type": "function_call_output",
                     "call_id": call.call_id,
                     "output": str(result)
                 })
 
-            # Отправляем результаты инструментов обратно модели
-            response = self.client.responses.create(
-                model=self.model,
-                instructions=self.instruction,
-                input=outputs,
-                tools=self.tools,
-                tool_choice=self.tool_choice,
-                previous_response_id=response.id,
-                store=True
+            # Передаём результаты инструментов обратно модели
+            response = self._create_response(
+                input_data=outputs,
+                previous_response_id=response.id
             )
 
-        # Не сохраняем незавершённый ответ как состояние сессии
-        if response.status == "incomplete":
-            print(
-                "WARNING: Incomplete response status. "
-                f"Reason={response.incomplete_details.reason}"
-            )
+        pending_calls = any(
+            item.type == "function_call"
+            for item in response.output
+        )
+
+        if response.status != "completed":
+            print(f"\n[Статус ответа: {response.status}]")
+
+        elif pending_calls:
+            print("\n[Достигнут лимит вызовов инструментов]")
+
         else:
             self.user_sessions[session_id] = response.id
 
